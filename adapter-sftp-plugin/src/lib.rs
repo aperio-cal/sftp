@@ -20,6 +20,7 @@ use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use adapter_sftp::{HostKeyVerifier, InMemoryHostKeyVerifier, SftpAuth, SftpSyncAdapter};
 use base64::Engine as _;
 use plugin_sdk::plugin_core::abi::OpenInstanceResult;
 use plugin_sdk::plugin_core::ffi::PluginCallResult;
@@ -29,7 +30,6 @@ use plugin_sdk::{
     PluginInstance,
 };
 use serde::Deserialize;
-use sync_adapter_sftp::{HostKeyVerifier, InMemoryHostKeyVerifier, SftpAuth, SftpSyncAdapter};
 use sync_core::{DeviceCursor, LogFile, LogFileName, MetaJson, Snapshot, SyncAdapter};
 
 plugin_sdk::sync_dispatch_helpers!(SftpSyncAdapter);

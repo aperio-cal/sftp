@@ -1,5 +1,5 @@
 [package]
-name = "sync-adapter-sftp-plugin"
+name = "adapter-sftp-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-sync-adapter-sftp = { path = "../sync-adapter-sftp" }
+adapter-sftp = { path = "../adapter-sftp" }
 sync-core.workspace = true
 
 serde.workspace = true
