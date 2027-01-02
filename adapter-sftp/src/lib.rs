@@ -724,53 +724,40 @@ fn select_wanted_logs(
     wanted
 }
 
-/// What `fetch_new_logs` does with a failed per-file open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FetchErrorDisposition {
-    /// The compactor deleted the file between READDIR and open —
-    /// the listing was merely stale. Skip the file silently; the
-    /// next round lists fresh.
-    SkipNotFoundRace,
-    /// Anything else fails the WHOLE fetch. Returning the rest of
-    /// the batch while dropping one file would let the orchestrator
-    /// advance the cursor past it — the file falls below the cursor
-    /// with no applied-length record, and its events are
-    /// permanently lost to this device. Failing keeps the cursor
-    /// put; the caller serves stale and retries next round (webdav
-    /// semantics).
-    FailBatch,
-}
-
-/// The single place deciding skip-vs-fail for a per-file fetch
-/// error, so the not-found race stays the ONLY silent skip.
-fn fetch_error_disposition(err: &russh_sftp::client::error::Error) -> FetchErrorDisposition {
-    if is_not_found(err) {
-        FetchErrorDisposition::SkipNotFoundRace
-    } else {
-        FetchErrorDisposition::FailBatch
+/// What a failed request says of the file at `path`, or of the server.
+fn refused(path: &str, err: &russh_sftp::client::error::Error) -> SyncError {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    let words = format!("{path}: {err}");
+    match err {
+        Error::Status(status) => match status.status_code {
+            StatusCode::NoSuchFile => SyncError::not_found(words),
+            StatusCode::PermissionDenied => SyncError::forbidden(words),
+            StatusCode::NoConnection | StatusCode::ConnectionLost => SyncError::network(words),
+            _ => SyncError::io(words),
+        },
+        _ => SyncError::network(words),
     }
 }
 
 /// Adapter-agnostic skeleton of `fetch_new_logs`: thread the
 /// listed `(filename, listed size)` pairs through
-/// [`select_wanted_logs`], read the survivors with bounded
-/// concurrency, and route every per-file error through
-/// `disposition`. Generic over the fetch closure + error type so
-/// the WIRING — sizes actually reaching the growth check, errors
-/// actually reaching the disposition — is unit-testable without
-/// an SSH server; the trait method is a thin instantiation whose
-/// only untested residue is the SFTP glue (attribute extraction
-/// plus the open/read closure).
-async fn fetch_logs_via<E, F, Fut>(
+/// [`select_wanted_logs`], and read the survivors with bounded
+/// concurrency. One that is gone is left out, one the server keeps
+/// comes back as unread ([`LogFile::gathered`]). Generic over the
+/// fetch closure so the WIRING — sizes actually reaching the growth
+/// check, errors actually reaching the files — is unit-testable
+/// without an SSH server; the trait method is a thin instantiation
+/// whose only untested residue is the SFTP glue (attribute
+/// extraction plus the open/read closure).
+async fn fetch_logs_via<F, Fut>(
     entries: impl IntoIterator<Item = (String, Option<u64>)>,
     since: &DeviceCursor,
-    disposition: impl Fn(&E) -> FetchErrorDisposition,
-    fail_batch: impl Fn(&LogFileName, &E) -> SyncError,
     fetch_one: F,
 ) -> SyncResult<Vec<LogFile>>
 where
     F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, E>>,
+    Fut: std::future::Future<Output = SyncResult<Vec<u8>>>,
 {
     let wanted = select_wanted_logs(entries, since);
     // Bounded concurrency: a multi-file backlog (onboarding,
@@ -779,30 +766,11 @@ where
     // sorts fetched logs chronologically before apply.
     let results: Vec<SyncResult<Option<LogFile>>> = stream::iter(wanted)
         .map(|parsed| {
-            let disposition = &disposition;
-            let fail_batch = &fail_batch;
             // Calling `fetch_one` here only BUILDS the future;
             // nothing runs until buffer_unordered polls it, so
             // the concurrency bound holds.
             let fut = fetch_one(parsed.to_filename());
-            async move {
-                match fut.await {
-                    Ok(bytes) => Ok(Some(LogFile {
-                        name: parsed,
-                        bytes,
-                    })),
-                    Err(err) => match disposition(&err) {
-                        FetchErrorDisposition::SkipNotFoundRace => {
-                            debug!(
-                                name = %parsed.to_filename(),
-                                "log file listed but no longer present",
-                            );
-                            Ok(None)
-                        }
-                        FetchErrorDisposition::FailBatch => Err(fail_batch(&parsed, &err)),
-                    },
-                }
-            }
+            async move { LogFile::gathered(parsed, fut.await.map(Some)) }
         })
         .buffer_unordered(LOG_FETCH_CONCURRENCY)
         .collect()
@@ -860,7 +828,7 @@ impl SyncAdapter for SftpSyncAdapter {
                         Ok(Some(MetaJson::from_bytes(&bytes)?))
                     }
                     Err(err) if is_not_found(&err) => Ok(None),
-                    Err(err) => Err(SyncError::network(format!("open meta.json: {err}"))),
+                    Err(err) => Err(refused(&path, &err)),
                 }
             })
         })
@@ -905,23 +873,21 @@ impl SyncAdapter for SftpSyncAdapter {
                         (entry.file_name(), listed_len)
                     }),
                     since,
-                    fetch_error_disposition,
-                    |name, err| {
-                        SyncError::network(format!(
-                            "fetch log {log_dir}/{}: {err}",
-                            name.to_filename(),
-                        ))
-                    },
                     |filename| async move {
                         let path = format!("{log_dir}/{filename}");
-                        let mut file = sftp.open(&path).await?;
+                        let opened = sftp.open(&path).await;
+                        let mut file = opened.map_err(|err| refused(&path, &err))?;
                         let mut bytes = Vec::new();
-                        // The read error (io::Error) converts into
-                        // the client error's IO variant — never a
-                        // Status, so read failures always fail the
-                        // batch, exactly as before the extraction.
-                        file.read_to_end(&mut bytes).await?;
-                        Ok(bytes)
+                        let Err(err) = file.read_to_end(&mut bytes).await else {
+                            return Ok(bytes);
+                        };
+                        // The error of a read does not say whether the
+                        // server or the file has the trouble; the next
+                        // answer does.
+                        Err(match sftp.metadata(&path).await {
+                            Ok(_) => SyncError::io(format!("{path}: {err}")),
+                            Err(err) => refused(&path, &err),
+                        })
                     },
                 )
                 .await
@@ -1172,33 +1138,26 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn fetch_error_disposition_skips_only_the_not_found_race() {
+    fn a_refusal_is_told_as_what_it_means() {
         use russh_sftp::protocol::StatusCode;
-        // Compactor deleted the file between READDIR and open → the
-        // listing was stale; skip silently.
-        assert_eq!(
-            fetch_error_disposition(&sftp_status_err(StatusCode::NoSuchFile)),
-            FetchErrorDisposition::SkipNotFoundRace,
-        );
-        // EVERYTHING else fails the whole batch — a silently skipped
-        // file would fall below the advancing cursor and lose its
-        // events forever.
-        assert_eq!(
-            fetch_error_disposition(&sftp_status_err(StatusCode::PermissionDenied)),
-            FetchErrorDisposition::FailBatch,
-        );
-        assert_eq!(
-            fetch_error_disposition(&russh_sftp::client::error::Error::Timeout),
-            FetchErrorDisposition::FailBatch,
-        );
+        for (status, code) in [
+            (StatusCode::NoSuchFile, "not_found"),
+            (StatusCode::PermissionDenied, "forbidden"),
+            (StatusCode::Failure, "io"),
+            (StatusCode::ConnectionLost, "network"),
+        ] {
+            assert_eq!(refused("a", &sftp_status_err(status)).code(), code);
+        }
+        let timeout = russh_sftp::client::error::Error::Timeout;
+        assert_eq!(refused("a", &timeout).code(), "network");
     }
 
     // -----------------------------------------------------------------
     // Fetch-skeleton wiring tests — fake fetch closure, no SSH.
     // These pin what the pure-helper tests above cannot: that the
     // listing→selection→per-file-fetch pipeline actually threads
-    // names + sizes into `select_wanted_logs` and routes errors
-    // through `fetch_error_disposition`.
+    // names + sizes into `select_wanted_logs`, and what became of a
+    // file into the answer.
     // -----------------------------------------------------------------
 
     #[tokio::test]
@@ -1228,8 +1187,6 @@ mod tests {
                 (log_name(1_000, "dev-b").to_filename(), Some(80)),
             ],
             &cursor,
-            fetch_error_disposition,
-            |name, err| SyncError::network(format!("{}: {err}", name.to_filename())),
             |filename| {
                 fetched.lock().expect("fetched poison").push(filename);
                 async { Ok(b"grown".to_vec()) }
@@ -1266,13 +1223,11 @@ mod tests {
                 (vanished_name.clone(), Some(10)),
             ],
             &cursor,
-            fetch_error_disposition,
-            |name, err| SyncError::network(format!("{}: {err}", name.to_filename())),
             |filename| {
                 let vanished = filename == vanished_name;
                 async move {
                     if vanished {
-                        Err(sftp_status_err(StatusCode::NoSuchFile))
+                        Err(refused("a", &sftp_status_err(StatusCode::NoSuchFile)))
                     } else {
                         Ok(b"kept".to_vec())
                     }
@@ -1285,44 +1240,35 @@ mod tests {
         assert_eq!(logs[0].name, kept);
     }
 
+    /// A file the server keeps holds up none of the others; a server that is gone does.
     #[tokio::test]
-    async fn fetch_skeleton_fails_whole_batch_on_other_errors() {
-        // Any non-not-found per-file error fails the WHOLE fetch —
-        // returning the rest would let the orchestrator advance the
-        // cursor past the broken file and lose its events forever.
+    async fn fetch_skeleton_names_a_file_the_server_keeps() {
         use russh_sftp::protocol::StatusCode;
-        let cursor = DeviceCursor {
-            last_seen_log: Utc.timestamp_opt(1_000, 0).unwrap(),
-            exclude_device: None,
-            known_lengths: Vec::new(),
-            fetch_unknown: false,
-        };
-        let broken_name = log_name(3_000, "dev-b").to_filename();
-        let err = fetch_logs_via(
-            [
-                (log_name(2_000, "dev-a").to_filename(), Some(10)),
-                (broken_name.clone(), Some(10)),
-            ],
-            &cursor,
-            fetch_error_disposition,
-            |name, err| SyncError::network(format!("{}: {err}", name.to_filename())),
-            |filename| {
-                let broken = filename == broken_name;
+        let cursor = DeviceCursor::epoch();
+        let [read, kept] = [(2_000, "dev-a"), (3_000, "dev-b")].map(|(ts, it)| log_name(ts, it));
+        for (status, whole) in [
+            (StatusCode::PermissionDenied, false),
+            (StatusCode::ConnectionLost, true),
+        ] {
+            let listed = [&read, &kept].map(|name| (name.to_filename(), Some(10)));
+            let fetched = fetch_logs_via(listed, &cursor, |filename| {
+                let is_kept = filename == kept.to_filename();
                 async move {
-                    if broken {
-                        Err(sftp_status_err(StatusCode::PermissionDenied))
-                    } else {
-                        Ok(Vec::new())
+                    match is_kept {
+                        true => Err(refused("a", &sftp_status_err(status))),
+                        false => Ok(b"read".to_vec()),
                     }
                 }
-            },
-        )
-        .await
-        .expect_err("a permission error must fail the batch");
-        assert!(
-            err.to_string().contains(&broken_name),
-            "batch error names the broken file: {err}",
-        );
+            });
+            match fetched.await {
+                Err(err) => assert!(whole && err.code() == "network", "{err}"),
+                Ok(logs) => {
+                    let unread: Vec<_> = logs.iter().filter(|log| log.unread.is_some()).collect();
+                    assert!(!whole && logs.len() == 2);
+                    assert_eq!(unread[0].name, kept);
+                }
+            }
+        }
     }
 
     /// An adapter on `base`, for the path helpers: nothing here connects.
